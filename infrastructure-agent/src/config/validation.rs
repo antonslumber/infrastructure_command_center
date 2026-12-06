@@ -44,6 +44,7 @@ pub fn validate_config(config: &AgentConfig) -> Result<(), ValidationError> {
         ("memory_seconds", config.intervals.memory_seconds),
         ("network_seconds", config.intervals.network_seconds),
         ("disk_seconds", config.intervals.disk_seconds),
+        ("disk_io_seconds", config.intervals.disk_io_seconds),
         ("system_seconds", config.intervals.system_seconds),
     ];
 

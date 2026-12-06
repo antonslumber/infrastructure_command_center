@@ -1,9 +1,9 @@
 use chrono::{DateTime, Utc};
 use infrastructure_agent::config::{load_config_from_str, resolve_or_create_agent_id};
 use infrastructure_agent::telemetry::{
-    CpuMetrics, DiskMetrics, InterfaceState, IntervalSummary, LogicalCpuMetrics, MemoryMetrics,
-    MetricState, NetworkMetrics, PlatformInfo, SwapMetrics, SystemMetrics, TelemetryEnvelope,
-    TelemetryMetrics, SCHEMA_VERSION,
+    CpuMetrics, DiskIoMetrics, DiskTelemetry, FilesystemKind, FilesystemMetrics, InterfaceState,
+    IntervalSummary, LogicalCpuMetrics, MemoryMetrics, MetricState, NetworkMetrics, PlatformInfo,
+    SwapMetrics, SystemMetrics, TelemetryEnvelope, TelemetryMetrics, SCHEMA_VERSION,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -115,9 +115,10 @@ fn envelope_generates_unique_v4_message_ids_while_preserving_stable_identities()
 
     let intervals = IntervalSummary {
         cpu_seconds: 15,
-        memory_seconds: 15,
+        memory_seconds: 60,
         network_seconds: 15,
         disk_seconds: 60,
+        disk_io_seconds: 15,
         system_seconds: 300,
     };
 
@@ -140,21 +141,26 @@ fn handles_empty_and_disabled_collection_groups_explicitly() {
         "node-empty-groups",
         IntervalSummary {
             cpu_seconds: 15,
-            memory_seconds: 15,
+            memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
+            disk_io_seconds: 15,
             system_seconds: 300,
         },
     );
 
-    envelope.metrics.disks = MetricState::Disabled;
+    envelope.metrics.disks.filesystems = MetricState::Disabled;
+    envelope.metrics.disks.devices = MetricState::Disabled;
     envelope.metrics.network = MetricState::Measured(Vec::new());
 
     let json = serde_json::to_string(&envelope).expect("serialize");
     let val: Value = serde_json::from_str(&json).expect("parse value");
 
-    assert_eq!(val["metrics"]["disks"]["state"], "disabled");
-    assert!(val["metrics"]["disks"].get("value").is_none());
+    assert_eq!(val["metrics"]["disks"]["filesystems"]["state"], "disabled");
+    assert!(val["metrics"]["disks"]["filesystems"]
+        .get("value")
+        .is_none());
+    assert_eq!(val["metrics"]["disks"]["devices"]["state"], "disabled");
     assert_eq!(val["metrics"]["network"]["state"], "measured");
     assert_eq!(val["metrics"]["network"]["value"], serde_json::json!([]));
 }
@@ -211,16 +217,29 @@ fn sample_envelope(
                 utilization_percent: MetricState::Measured(0.0),
             },
         },
-        disks: MetricState::Measured(vec![DiskMetrics {
-            mount_point: "C:\\".to_string(),
-            device_name: MetricState::Measured("NVMe0".to_string()),
-            filesystem: MetricState::Measured("NTFS".to_string()),
-            total_bytes: MetricState::Measured(1_000_000_000_000),
-            used_bytes: MetricState::Measured(400_000_000_000),
-            available_bytes: MetricState::Measured(600_000_000_000),
-            usage_percent: MetricState::Measured(40.0),
-            is_removable: MetricState::Measured(false),
-        }]),
+        disks: DiskTelemetry {
+            filesystems: MetricState::Measured(vec![FilesystemMetrics {
+                id: "C:\\".to_string(),
+                mount_point: "C:\\".to_string(),
+                device_name: MetricState::Measured("NVMe0".to_string()),
+                filesystem: MetricState::Measured("NTFS".to_string()),
+                kind: MetricState::Measured(FilesystemKind::Ssd),
+                is_removable: MetricState::Measured(false),
+                total_bytes: MetricState::Measured(1_000_000_000_000),
+                available_bytes: MetricState::Measured(600_000_000_000),
+                used_bytes: MetricState::Measured(400_000_000_000),
+                utilization_percent: MetricState::Measured(40.0),
+            }]),
+            devices: MetricState::Measured(vec![DiskIoMetrics {
+                id: "PhysicalDrive0".to_string(),
+                read_bytes: MetricState::Measured(1024),
+                written_bytes: MetricState::Measured(2048),
+                read_operations: MetricState::Measured(4),
+                write_operations: MetricState::Measured(8),
+                read_bytes_per_sec: MetricState::NotSampled,
+                write_bytes_per_sec: MetricState::NotSampled,
+            }]),
+        },
         network: MetricState::Measured(vec![NetworkMetrics {
             interface: "Ethernet".to_string(),
             received_bytes: MetricState::Measured(1024),

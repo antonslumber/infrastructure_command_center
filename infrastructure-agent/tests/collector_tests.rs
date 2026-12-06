@@ -1,4 +1,9 @@
 use infrastructure_agent::collectors::cpu::{build_cpu_metrics, CpuCollector, RawCpuSample};
+use infrastructure_agent::collectors::disk::{
+    build_filesystem_metrics, classify_windows_disk_error, compute_io_deltas, parse_proc_diskstats,
+    should_include_filesystem, DiskCollector, IoCounterBaseline, PlatformDiskIoError,
+    RawDiskIoSample, RawFilesystemSample,
+};
 use infrastructure_agent::collectors::memory::{
     build_memory_metrics, MemoryCollector, RawMemorySample,
 };
@@ -7,12 +12,14 @@ use infrastructure_agent::collectors::system::{
 };
 use infrastructure_agent::collectors::{sanitize_error_message, MAX_ERROR_MESSAGE_LEN};
 use infrastructure_agent::config::resolve_or_create_agent_id;
+use infrastructure_agent::config::settings::DiskFilterConfig;
 use infrastructure_agent::telemetry::{
-    CpuMetrics, IntervalSummary, LoadAverage, MemoryMetrics, MetricState, SwapMetrics,
-    TelemetryEnvelope, TelemetryMetrics,
+    CpuMetrics, DiskTelemetry, FilesystemKind, IntervalSummary, LoadAverage, MemoryMetrics,
+    MetricState, SwapMetrics, TelemetryEnvelope, TelemetryMetrics,
 };
+use std::collections::HashMap;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
 use tempfile::TempDir;
 
@@ -184,9 +191,10 @@ fn serializes_collected_system_snapshot_into_telemetry_envelope() {
         snapshot.platform,
         IntervalSummary {
             cpu_seconds: 15,
-            memory_seconds: 15,
+            memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
+            disk_io_seconds: 15,
             system_seconds: 300,
         },
         TelemetryMetrics {
@@ -210,7 +218,10 @@ fn serializes_collected_system_snapshot_into_telemetry_envelope() {
                     utilization_percent: MetricState::NotSampled,
                 },
             },
-            disks: MetricState::NotSampled,
+            disks: DiskTelemetry {
+                filesystems: MetricState::NotSampled,
+                devices: MetricState::NotSampled,
+            },
             network: MetricState::NotSampled,
         },
     );
@@ -361,9 +372,10 @@ fn cpu_metrics_roundtrip_in_telemetry_envelope_json() {
         sys_snapshot.platform,
         IntervalSummary {
             cpu_seconds: 15,
-            memory_seconds: 15,
+            memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
+            disk_io_seconds: 15,
             system_seconds: 300,
         },
         TelemetryMetrics {
@@ -382,7 +394,10 @@ fn cpu_metrics_roundtrip_in_telemetry_envelope_json() {
                     utilization_percent: MetricState::NotSampled,
                 },
             },
-            disks: MetricState::NotSampled,
+            disks: DiskTelemetry {
+                filesystems: MetricState::NotSampled,
+                devices: MetricState::NotSampled,
+            },
             network: MetricState::NotSampled,
         },
     );
@@ -628,6 +643,7 @@ fn memory_metrics_roundtrip_in_telemetry_envelope_json() {
             memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
+            disk_io_seconds: 15,
             system_seconds: 300,
         },
         TelemetryMetrics {
@@ -639,7 +655,10 @@ fn memory_metrics_roundtrip_in_telemetry_envelope_json() {
                 load_average: MetricState::NotSampled,
             },
             memory,
-            disks: MetricState::NotSampled,
+            disks: DiskTelemetry {
+                filesystems: MetricState::NotSampled,
+                devices: MetricState::NotSampled,
+            },
             network: MetricState::NotSampled,
         },
     );
@@ -731,4 +750,509 @@ fn memory_live_smoke_test() {
     }
 
     let _ = used;
+}
+
+// --- Disk collector deterministic unit tests ---
+
+#[test]
+fn disk_computes_capacity_used_and_utilization_including_zero_usage() {
+    let fs = build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "/".to_string(),
+        device_name: Some("/dev/nvme0n1p2".to_string()),
+        filesystem: Some("ext4".to_string()),
+        kind: Some(FilesystemKind::Ssd),
+        is_removable: false,
+        total_bytes: 1_000_000,
+        available_bytes: 250_000,
+    });
+
+    assert_eq!(fs.id, "/");
+    assert_eq!(fs.total_bytes, MetricState::Measured(1_000_000));
+    assert_eq!(fs.available_bytes, MetricState::Measured(250_000));
+    assert_eq!(fs.used_bytes, MetricState::Measured(750_000));
+    assert_eq!(fs.utilization_percent, MetricState::Measured(75.0));
+
+    let empty_fs = build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "D:\\".to_string(),
+        device_name: Some("Data".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        kind: Some(FilesystemKind::Hdd),
+        is_removable: false,
+        total_bytes: 500_000,
+        available_bytes: 500_000,
+    });
+
+    assert_eq!(empty_fs.used_bytes, MetricState::Measured(0));
+    assert_eq!(empty_fs.utilization_percent, MetricState::Measured(0.0));
+}
+
+#[test]
+fn disk_zero_total_and_available_exceeding_total_are_handled_safely() {
+    let unready = build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "E:\\".to_string(),
+        device_name: None,
+        filesystem: None,
+        kind: None,
+        is_removable: true,
+        total_bytes: 0,
+        available_bytes: 0,
+    });
+
+    assert!(matches!(
+        unready.total_bytes,
+        MetricState::Unavailable { .. }
+    ));
+    assert!(matches!(
+        unready.used_bytes,
+        MetricState::Unavailable { .. }
+    ));
+    assert!(matches!(
+        unready.utilization_percent,
+        MetricState::Unavailable { .. }
+    ));
+    assert!(matches!(unready.kind, MetricState::Unavailable { .. }));
+
+    let invalid = build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "/mnt/bad".to_string(),
+        device_name: Some("/dev/sdb1".to_string()),
+        filesystem: Some("ext4".to_string()),
+        kind: None,
+        is_removable: false,
+        total_bytes: 1_000,
+        available_bytes: 1_500,
+    });
+
+    assert_eq!(invalid.total_bytes, MetricState::Measured(1_000));
+    assert!(matches!(invalid.used_bytes, MetricState::Error { .. }));
+    assert!(matches!(
+        invalid.utilization_percent,
+        MetricState::Error { .. }
+    ));
+
+    // Another filesystem built alongside it remains unaffected.
+    let healthy = build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "/".to_string(),
+        device_name: Some("/dev/sda1".to_string()),
+        filesystem: Some("ext4".to_string()),
+        kind: Some(FilesystemKind::Ssd),
+        is_removable: false,
+        total_bytes: 1_000,
+        available_bytes: 500,
+    });
+    assert_eq!(healthy.utilization_percent, MetricState::Measured(50.0));
+}
+
+#[test]
+fn disk_filtering_excludes_virtual_network_and_prefix_mounts() {
+    let mut filter = DiskFilterConfig::default();
+
+    let samples = [
+        RawFilesystemSample {
+            mount_point: "/".to_string(),
+            device_name: Some("/dev/vda1".to_string()),
+            filesystem: Some("ext4".to_string()),
+            kind: Some(FilesystemKind::Ssd),
+            is_removable: false,
+            total_bytes: 100,
+            available_bytes: 50,
+        },
+        RawFilesystemSample {
+            mount_point: "/var/lib/docker/overlay2/abc/merged".to_string(),
+            device_name: Some("overlay".to_string()),
+            filesystem: Some("overlay".to_string()),
+            kind: None,
+            is_removable: false,
+            total_bytes: 100,
+            available_bytes: 50,
+        },
+        RawFilesystemSample {
+            mount_point: "/dev/shm".to_string(),
+            device_name: Some("tmpfs".to_string()),
+            filesystem: Some("tmpfs".to_string()),
+            kind: None,
+            is_removable: false,
+            total_bytes: 100,
+            available_bytes: 50,
+        },
+        RawFilesystemSample {
+            mount_point: "/mnt/nas".to_string(),
+            device_name: Some("//nas/share".to_string()),
+            filesystem: Some("cifs".to_string()),
+            kind: None,
+            is_removable: false,
+            total_bytes: 100,
+            available_bytes: 50,
+        },
+        RawFilesystemSample {
+            mount_point: "/snap/core22/123".to_string(),
+            device_name: Some("/dev/loop0".to_string()),
+            filesystem: Some("squashfs".to_string()),
+            kind: None,
+            is_removable: false,
+            total_bytes: 100,
+            available_bytes: 0,
+        },
+        RawFilesystemSample {
+            mount_point: "F:\\".to_string(),
+            device_name: Some("USB".to_string()),
+            filesystem: Some("exFAT".to_string()),
+            kind: None,
+            is_removable: true,
+            total_bytes: 100,
+            available_bytes: 80,
+        },
+    ];
+
+    let kept: Vec<String> = samples
+        .iter()
+        .filter(|s| should_include_filesystem(s, &filter))
+        .map(|s| s.mount_point.clone())
+        .collect();
+    assert_eq!(kept, vec!["/".to_string(), "F:\\".to_string()]);
+
+    filter.exclude_removable = true;
+    let kept_non_removable: Vec<String> = samples
+        .iter()
+        .filter(|s| should_include_filesystem(s, &filter))
+        .map(|s| s.mount_point.clone())
+        .collect();
+    assert_eq!(kept_non_removable, vec!["/".to_string()]);
+}
+
+#[test]
+fn disk_io_first_sample_delta_and_counter_reset_behave_safely() {
+    let mut baselines: HashMap<String, IoCounterBaseline> = HashMap::new();
+    let t0 = Instant::now();
+
+    let first = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "nvme0n1".to_string(),
+            instance_key: "259:0".to_string(),
+            read_bytes: 10_000,
+            written_bytes: 5_000,
+            read_operations: 100,
+            write_operations: 50,
+        }],
+        t0,
+    );
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].read_bytes, MetricState::Measured(10_000));
+    assert_eq!(first[0].read_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(first[0].write_bytes_per_sec, MetricState::NotSampled);
+
+    let t1 = t0 + Duration::from_secs(2);
+    let second = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "nvme0n1".to_string(),
+            instance_key: "259:0".to_string(),
+            read_bytes: 14_000,
+            written_bytes: 7_000,
+            read_operations: 120,
+            write_operations: 60,
+        }],
+        t1,
+    );
+    assert_eq!(second[0].read_bytes_per_sec, MetricState::Measured(2_000.0));
+    assert_eq!(
+        second[0].write_bytes_per_sec,
+        MetricState::Measured(1_000.0)
+    );
+
+    // Counter reset (curr < prev) must never underflow or produce negative throughput.
+    let t2 = t1 + Duration::from_secs(2);
+    let reset = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "nvme0n1".to_string(),
+            instance_key: "259:0".to_string(),
+            read_bytes: 500,
+            written_bytes: 8_000,
+            read_operations: 5,
+            write_operations: 70,
+        }],
+        t2,
+    );
+    assert!(matches!(
+        reset[0].read_bytes_per_sec,
+        MetricState::Unavailable { .. }
+    ));
+    assert_eq!(reset[0].write_bytes_per_sec, MetricState::Measured(500.0));
+}
+
+#[test]
+fn disk_io_device_removal_rediscovery_and_identity_change_reset_baseline() {
+    let mut baselines: HashMap<String, IoCounterBaseline> = HashMap::new();
+    let t0 = Instant::now();
+
+    let _ = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "sdb".to_string(),
+            instance_key: "8:16".to_string(),
+            read_bytes: 10_000,
+            written_bytes: 2_000,
+            read_operations: 10,
+            write_operations: 5,
+        }],
+        t0,
+    );
+    assert!(baselines.contains_key("sdb"));
+
+    // Device removed on t1 -> baseline must be pruned.
+    let t1 = t0 + Duration::from_secs(1);
+    let removed = compute_io_deltas(&mut baselines, vec![], t1);
+    assert!(removed.is_empty());
+    assert!(!baselines.contains_key("sdb"));
+
+    // Re-discovered on t2 -> first sample after re-discovery must be NotSampled.
+    let t2 = t1 + Duration::from_secs(1);
+    let rediscovered = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "sdb".to_string(),
+            instance_key: "8:16".to_string(),
+            read_bytes: 12_000,
+            written_bytes: 3_000,
+            read_operations: 12,
+            write_operations: 6,
+        }],
+        t2,
+    );
+    assert_eq!(rediscovered[0].read_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(rediscovered[0].write_bytes_per_sec, MetricState::NotSampled);
+
+    // Same id `"sdb"` but different instance_key (`8:32`) -> must reset to NotSampled.
+    let t3 = t2 + Duration::from_secs(1);
+    let replaced = compute_io_deltas(
+        &mut baselines,
+        vec![RawDiskIoSample {
+            id: "sdb".to_string(),
+            instance_key: "8:32".to_string(),
+            read_bytes: 20_000,
+            written_bytes: 9_000,
+            read_operations: 20,
+            write_operations: 10,
+        }],
+        t3,
+    );
+    assert_eq!(replaced[0].read_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(replaced[0].write_bytes_per_sec, MetricState::NotSampled);
+}
+
+#[test]
+fn proc_diskstats_parses_whole_devices_and_excludes_partitions_and_loops() {
+    let sample = "\
+   7       0 loop0 10 0 20 0 0 0 0 0 0 0 0
+   8       0 sda 100 0 2000 0 50 0 1000 0 0 0 0
+   8       1 sda1 80 0 1600 0 40 0 800 0 0 0 0
+ 253       0 vda 10 0 100 0 5 0 50 0 0 0 0
+ 253       1 vda1 8 0 80 0 4 0 40 0 0 0 0
+ 202       0 xvda 12 0 200 0 6 0 100 0 0 0 0
+ 179       0 mmcblk0 20 0 400 0 10 0 200 0 0 0 0
+ 179       1 mmcblk0p1 15 0 300 0 8 0 150 0 0 0 0
+ 253       2 dm-0 90 0 1500 0 45 0 900 0 0 0 0
+ 259       0 nvme0n1 300 0 4000 0 150 0 2000 0 0 0 0
+ 259       1 nvme0n1p1 290 0 3900 0 140 0 1900 0 0 0 0
+ 252       0 zram0 1 0 2 0 1 0 2 0 0 0 0
+";
+    let parsed = parse_proc_diskstats(sample);
+    let ids: Vec<&str> = parsed.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["dm-0", "mmcblk0", "nvme0n1", "sda", "vda", "xvda"]
+    );
+    let nvme = parsed.iter().find(|d| d.id == "nvme0n1").expect("nvme0n1");
+    assert_eq!(nvme.instance_key, "259:0");
+    assert_eq!(nvme.read_bytes, 4000 * 512);
+    assert_eq!(nvme.written_bytes, 2000 * 512);
+    assert_eq!(nvme.read_operations, 300);
+    assert_eq!(nvme.write_operations, 150);
+}
+
+#[test]
+fn windows_disk_error_classification_is_conservative() {
+    assert!(matches!(
+        classify_windows_disk_error(5),
+        PlatformDiskIoError::Unavailable(_)
+    ));
+    assert_eq!(
+        classify_windows_disk_error(1),
+        PlatformDiskIoError::Unsupported
+    );
+    assert_eq!(
+        classify_windows_disk_error(50),
+        PlatformDiskIoError::Unsupported
+    );
+    for transient_or_removed in [2, 3, 21, 31, 1117, 1167] {
+        assert!(
+            matches!(
+                classify_windows_disk_error(transient_or_removed),
+                PlatformDiskIoError::Unavailable(_)
+            ),
+            "code {transient_or_removed} should map to Unavailable"
+        );
+    }
+    assert!(matches!(
+        classify_windows_disk_error(87),
+        PlatformDiskIoError::Error(_)
+    ));
+    assert!(matches!(
+        classify_windows_disk_error(9999),
+        PlatformDiskIoError::Error(_)
+    ));
+}
+
+#[test]
+fn disk_disabled_and_envelope_roundtrip() {
+    let mut collector = DiskCollector::new();
+    let filter = DiskFilterConfig::default();
+    let disabled = collector.sample(false, false, &filter);
+    assert_eq!(disabled.filesystems, MetricState::Disabled);
+    assert_eq!(disabled.devices, MetricState::Disabled);
+
+    let temp = TempDir::new().expect("tempdir");
+    let agent_id = resolve_or_create_agent_id(temp.path()).expect("agent_id");
+    let sys_snapshot = collect_system();
+    let filesystems = MetricState::Measured(vec![build_filesystem_metrics(RawFilesystemSample {
+        mount_point: "/".to_string(),
+        device_name: Some("/dev/vda1".to_string()),
+        filesystem: Some("ext4".to_string()),
+        kind: Some(FilesystemKind::Ssd),
+        is_removable: false,
+        total_bytes: 100_000,
+        available_bytes: 40_000,
+    })]);
+
+    let envelope = TelemetryEnvelope::new(
+        agent_id,
+        "node-disk-json",
+        sys_snapshot.metrics.hostname.clone(),
+        sys_snapshot.platform,
+        IntervalSummary {
+            cpu_seconds: 15,
+            memory_seconds: 60,
+            network_seconds: 15,
+            disk_seconds: 60,
+            disk_io_seconds: 15,
+            system_seconds: 300,
+        },
+        TelemetryMetrics {
+            system: sys_snapshot.metrics,
+            cpu: CpuMetrics {
+                utilization_percent: MetricState::NotSampled,
+                per_core: MetricState::NotSampled,
+                logical_cpu_count: MetricState::NotSampled,
+                load_average: MetricState::NotSampled,
+            },
+            memory: MemoryMetrics {
+                total_bytes: MetricState::NotSampled,
+                used_bytes: MetricState::NotSampled,
+                available_bytes: MetricState::NotSampled,
+                free_bytes: MetricState::NotSampled,
+                utilization_percent: MetricState::NotSampled,
+                swap: SwapMetrics {
+                    total_bytes: MetricState::NotSampled,
+                    used_bytes: MetricState::NotSampled,
+                    free_bytes: MetricState::NotSampled,
+                    utilization_percent: MetricState::NotSampled,
+                },
+            },
+            disks: DiskTelemetry {
+                filesystems,
+                devices: MetricState::Unsupported,
+            },
+            network: MetricState::NotSampled,
+        },
+    );
+
+    let json = serde_json::to_string(&envelope).expect("serialize");
+    let decoded: TelemetryEnvelope = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.metrics.disks, envelope.metrics.disks);
+}
+
+// --- Disk collector live system smoke test ---
+
+#[test]
+fn disk_live_smoke_test() {
+    let mut collector = DiskCollector::new();
+    let filter = DiskFilterConfig::default();
+
+    let first = collector.sample(true, true, &filter);
+
+    match &first.filesystems {
+        MetricState::Measured(list) => {
+            eprintln!(
+                "disk_live_smoke_test: discovered filesystems = {}",
+                list.len()
+            );
+            assert!(!list.is_empty(), "expected at least one mounted filesystem");
+            for fs in list {
+                eprintln!(
+                    "  fs mount={} type={:?} kind={:?} removable={:?}",
+                    fs.mount_point, fs.filesystem, fs.kind, fs.is_removable
+                );
+                assert!(!fs.mount_point.is_empty());
+                if let (
+                    MetricState::Measured(total),
+                    MetricState::Measured(avail),
+                    MetricState::Measured(used),
+                    MetricState::Measured(pct),
+                ) = (
+                    &fs.total_bytes,
+                    &fs.available_bytes,
+                    &fs.used_bytes,
+                    &fs.utilization_percent,
+                ) {
+                    assert!(*total > 0);
+                    assert!(*avail <= *total);
+                    assert_eq!(*used, *total - *avail);
+                    assert!(pct.is_finite() && (0.0..=100.0).contains(pct));
+                }
+            }
+        }
+        other => panic!("expected Measured filesystems on live host, got {other:?}"),
+    }
+
+    match &first.devices {
+        MetricState::Measured(devs) => {
+            eprintln!(
+                "disk_live_smoke_test: discovered physical devices = {}",
+                devs.len()
+            );
+            for dev in devs {
+                eprintln!(
+                    "  dev={} first_read_bps={:?} first_write_bps={:?}",
+                    dev.id, dev.read_bytes_per_sec, dev.write_bytes_per_sec
+                );
+                assert!(!dev.id.is_empty());
+                assert_eq!(dev.read_bytes_per_sec, MetricState::NotSampled);
+                assert_eq!(dev.write_bytes_per_sec, MetricState::NotSampled);
+            }
+
+            std::thread::sleep(Duration::from_millis(50));
+            let second = collector.sample_devices(true);
+            if let MetricState::Measured(devs2) = second {
+                for dev in devs2 {
+                    eprintln!(
+                        "  dev={} second_read_bps={:?} second_write_bps={:?}",
+                        dev.id, dev.read_bytes_per_sec, dev.write_bytes_per_sec
+                    );
+                    assert!(
+                        matches!(
+                            dev.read_bytes_per_sec,
+                            MetricState::Measured(_) | MetricState::Unavailable { .. }
+                        ),
+                        "unexpected read_bytes_per_sec state: {:?}",
+                        dev.read_bytes_per_sec
+                    );
+                }
+            }
+        }
+        other @ (MetricState::Unsupported | MetricState::Unavailable { .. }) => {
+            eprintln!("disk_live_smoke_test: physical devices state = {other:?}");
+        }
+        other => panic!("unexpected devices state on live host: {other:?}"),
+    }
 }

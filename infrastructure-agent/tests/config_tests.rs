@@ -19,8 +19,10 @@ fn parses_example_config_file() {
     assert_eq!(config.intervals.memory_seconds, 60);
     assert_eq!(config.intervals.network_seconds, 15);
     assert_eq!(config.intervals.disk_seconds, 60);
+    assert_eq!(config.intervals.disk_io_seconds, 15);
     assert_eq!(config.intervals.system_seconds, 300);
     assert!(config.collectors.cpu);
+    assert!(config.collectors.disk_io);
     assert!(!config.output.pretty);
     assert_eq!(config.logging.level, "info");
 }

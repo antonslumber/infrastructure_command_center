@@ -11,6 +11,7 @@ cpu_seconds = 15
 memory_seconds = 60
 network_seconds = 15
 disk_seconds = 60
+disk_io_seconds = 15
 system_seconds = 300
 
 [collectors]
@@ -18,15 +19,17 @@ system = true
 cpu = true
 memory = true
 disk = true
+disk_io = true
 network = true
 
 [disk]
-# Virtual/pseudo filesystems excluded by default.
+# Virtual, pseudo, and network filesystems excluded by default.
 exclude_filesystems = [
   "tmpfs",
   "devtmpfs",
   "proc",
   "sysfs",
+  "devpts",
   "cgroup",
   "cgroup2",
   "overlay",
@@ -40,8 +43,18 @@ exclude_filesystems = [
   "ramfs",
   "hugetlbfs",
   "mqueue",
+  "autofs",
+  "binfmt_misc",
+  "efivarfs",
+  "rpc_pipefs",
+  "nfs",
+  "nfs4",
+  "cifs",
+  "smb3",
+  "9p",
 ]
-exclude_mount_prefixes = []
+exclude_mount_prefixes = ["/proc", "/sys", "/dev", "/run", "/snap"]
+exclude_removable = false
 
 [output]
 # Compact NDJSON by default; set to true for human-readable local output.

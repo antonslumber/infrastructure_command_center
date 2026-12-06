@@ -98,6 +98,7 @@ pub struct IntervalSummary {
     pub memory_seconds: u64,
     pub network_seconds: u64,
     pub disk_seconds: u64,
+    pub disk_io_seconds: u64,
     pub system_seconds: u64,
 }
 
@@ -108,6 +109,7 @@ impl From<&IntervalConfig> for IntervalSummary {
             memory_seconds: cfg.memory_seconds,
             network_seconds: cfg.network_seconds,
             disk_seconds: cfg.disk_seconds,
+            disk_io_seconds: cfg.disk_io_seconds,
             system_seconds: cfg.system_seconds,
         }
     }
@@ -119,7 +121,7 @@ pub struct TelemetryMetrics {
     pub system: SystemMetrics,
     pub cpu: CpuMetrics,
     pub memory: MemoryMetrics,
-    pub disks: MetricState<Vec<DiskMetrics>>,
+    pub disks: DiskTelemetry,
     pub network: MetricState<Vec<NetworkMetrics>>,
 }
 
@@ -192,17 +194,47 @@ pub struct SwapMetrics {
     pub utilization_percent: MetricState<f64>,
 }
 
+/// Filesystem capacity and physical disk I/O telemetry, kept strictly separate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskTelemetry {
+    pub filesystems: MetricState<Vec<FilesystemMetrics>>,
+    pub devices: MetricState<Vec<DiskIoMetrics>>,
+}
+
 /// Capacity and usage metrics for a single mounted filesystem.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DiskMetrics {
+pub struct FilesystemMetrics {
+    pub id: String,
     pub mount_point: String,
     pub device_name: MetricState<String>,
     pub filesystem: MetricState<String>,
-    pub total_bytes: MetricState<u64>,
-    pub used_bytes: MetricState<u64>,
-    pub available_bytes: MetricState<u64>,
-    pub usage_percent: MetricState<f64>,
+    pub kind: MetricState<FilesystemKind>,
     pub is_removable: MetricState<bool>,
+    pub total_bytes: MetricState<u64>,
+    pub available_bytes: MetricState<u64>,
+    pub used_bytes: MetricState<u64>,
+    pub utilization_percent: MetricState<f64>,
+}
+
+/// Underlying storage media kind where reported by the OS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemKind {
+    Hdd,
+    Ssd,
+    Unknown,
+}
+
+/// Cumulative I/O counters and derived throughput for a physical block device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskIoMetrics {
+    pub id: String,
+    pub read_bytes: MetricState<u64>,
+    pub written_bytes: MetricState<u64>,
+    pub read_operations: MetricState<u64>,
+    pub write_operations: MetricState<u64>,
+    pub read_bytes_per_sec: MetricState<f64>,
+    pub write_bytes_per_sec: MetricState<f64>,
 }
 
 /// Cumulative counters and derived throughput for a single network interface.

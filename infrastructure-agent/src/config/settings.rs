@@ -40,6 +40,7 @@ pub struct IntervalConfig {
     pub memory_seconds: u64,
     pub network_seconds: u64,
     pub disk_seconds: u64,
+    pub disk_io_seconds: u64,
     pub system_seconds: u64,
 }
 
@@ -50,6 +51,7 @@ impl Default for IntervalConfig {
             memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
+            disk_io_seconds: 15,
             system_seconds: 300,
         }
     }
@@ -63,6 +65,7 @@ pub struct CollectorToggleConfig {
     pub cpu: bool,
     pub memory: bool,
     pub disk: bool,
+    pub disk_io: bool,
     pub network: bool,
 }
 
@@ -73,6 +76,7 @@ impl Default for CollectorToggleConfig {
             cpu: true,
             memory: true,
             disk: true,
+            disk_io: true,
             network: true,
         }
     }
@@ -82,17 +86,20 @@ impl Default for CollectorToggleConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiskFilterConfig {
-    /// Filesystem types excluded by default (e.g., virtual/pseudo filesystems).
+    /// Filesystem types excluded by default (e.g., virtual/pseudo/network filesystems).
     pub exclude_filesystems: Vec<String>,
-    /// Mount path prefixes to exclude (e.g., `/snap`, `/run`).
+    /// Mount path prefixes to exclude (e.g., `/proc`, `/sys`, `/dev`, `/snap`).
     pub exclude_mount_prefixes: Vec<String>,
+    /// Whether to exclude removable drives (e.g., USB sticks). Default: `false`.
+    pub exclude_removable: bool,
 }
 
 impl Default for DiskFilterConfig {
     fn default() -> Self {
         Self {
             exclude_filesystems: default_excluded_filesystems(),
-            exclude_mount_prefixes: Vec::new(),
+            exclude_mount_prefixes: default_excluded_mount_prefixes(),
+            exclude_removable: false,
         }
     }
 }
@@ -127,6 +134,7 @@ fn default_excluded_filesystems() -> Vec<String> {
         "devtmpfs",
         "proc",
         "sysfs",
+        "devpts",
         "cgroup",
         "cgroup2",
         "overlay",
@@ -140,8 +148,24 @@ fn default_excluded_filesystems() -> Vec<String> {
         "ramfs",
         "hugetlbfs",
         "mqueue",
+        "autofs",
+        "binfmt_misc",
+        "efivarfs",
+        "rpc_pipefs",
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "9p",
     ]
     .into_iter()
     .map(String::from)
     .collect()
+}
+
+fn default_excluded_mount_prefixes() -> Vec<String> {
+    ["/proc", "/sys", "/dev", "/run", "/snap"]
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
