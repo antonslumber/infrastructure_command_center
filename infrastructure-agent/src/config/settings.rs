@@ -47,7 +47,7 @@ impl Default for IntervalConfig {
     fn default() -> Self {
         Self {
             cpu_seconds: 15,
-            memory_seconds: 15,
+            memory_seconds: 60,
             network_seconds: 15,
             disk_seconds: 60,
             system_seconds: 300,

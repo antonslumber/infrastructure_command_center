@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use infrastructure_agent::config::{load_config_from_str, resolve_or_create_agent_id};
 use infrastructure_agent::telemetry::{
     CpuMetrics, DiskMetrics, InterfaceState, IntervalSummary, LogicalCpuMetrics, MemoryMetrics,
-    MetricState, NetworkMetrics, PlatformInfo, SystemMetrics, TelemetryEnvelope, TelemetryMetrics,
-    SCHEMA_VERSION,
+    MetricState, NetworkMetrics, PlatformInfo, SwapMetrics, SystemMetrics, TelemetryEnvelope,
+    TelemetryMetrics, SCHEMA_VERSION,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -204,8 +204,12 @@ fn sample_envelope(
             available_bytes: MetricState::Measured(21_474_836_480),
             free_bytes: MetricState::Unsupported,
             utilization_percent: MetricState::Measured(37.5),
-            swap_total_bytes: MetricState::Measured(4_294_967_296),
-            swap_used_bytes: MetricState::Measured(0),
+            swap: SwapMetrics {
+                total_bytes: MetricState::Measured(4_294_967_296),
+                used_bytes: MetricState::Measured(0),
+                free_bytes: MetricState::Measured(4_294_967_296),
+                utilization_percent: MetricState::Measured(0.0),
+            },
         },
         disks: MetricState::Measured(vec![DiskMetrics {
             mount_point: "C:\\".to_string(),

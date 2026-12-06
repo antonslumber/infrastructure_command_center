@@ -16,7 +16,7 @@ fn parses_example_config_file() {
 
     assert_eq!(config.agent.node_id, "node_001");
     assert_eq!(config.intervals.cpu_seconds, 15);
-    assert_eq!(config.intervals.memory_seconds, 15);
+    assert_eq!(config.intervals.memory_seconds, 60);
     assert_eq!(config.intervals.network_seconds, 15);
     assert_eq!(config.intervals.disk_seconds, 60);
     assert_eq!(config.intervals.system_seconds, 300);

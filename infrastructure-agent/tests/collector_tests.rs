@@ -1,12 +1,15 @@
 use infrastructure_agent::collectors::cpu::{build_cpu_metrics, CpuCollector, RawCpuSample};
+use infrastructure_agent::collectors::memory::{
+    build_memory_metrics, MemoryCollector, RawMemorySample,
+};
 use infrastructure_agent::collectors::system::{
     build_system_snapshot, collect_system, parse_proc_uptime, read_proc_uptime_from, RawSystemInfo,
 };
 use infrastructure_agent::collectors::{sanitize_error_message, MAX_ERROR_MESSAGE_LEN};
 use infrastructure_agent::config::resolve_or_create_agent_id;
 use infrastructure_agent::telemetry::{
-    CpuMetrics, IntervalSummary, LoadAverage, MemoryMetrics, MetricState, TelemetryEnvelope,
-    TelemetryMetrics,
+    CpuMetrics, IntervalSummary, LoadAverage, MemoryMetrics, MetricState, SwapMetrics,
+    TelemetryEnvelope, TelemetryMetrics,
 };
 use std::fs;
 use std::time::Duration;
@@ -200,8 +203,12 @@ fn serializes_collected_system_snapshot_into_telemetry_envelope() {
                 available_bytes: MetricState::NotSampled,
                 free_bytes: MetricState::NotSampled,
                 utilization_percent: MetricState::NotSampled,
-                swap_total_bytes: MetricState::NotSampled,
-                swap_used_bytes: MetricState::NotSampled,
+                swap: SwapMetrics {
+                    total_bytes: MetricState::NotSampled,
+                    used_bytes: MetricState::NotSampled,
+                    free_bytes: MetricState::NotSampled,
+                    utilization_percent: MetricState::NotSampled,
+                },
             },
             disks: MetricState::NotSampled,
             network: MetricState::NotSampled,
@@ -368,8 +375,12 @@ fn cpu_metrics_roundtrip_in_telemetry_envelope_json() {
                 available_bytes: MetricState::NotSampled,
                 free_bytes: MetricState::NotSampled,
                 utilization_percent: MetricState::NotSampled,
-                swap_total_bytes: MetricState::NotSampled,
-                swap_used_bytes: MetricState::NotSampled,
+                swap: SwapMetrics {
+                    total_bytes: MetricState::NotSampled,
+                    used_bytes: MetricState::NotSampled,
+                    free_bytes: MetricState::NotSampled,
+                    utilization_percent: MetricState::NotSampled,
+                },
             },
             disks: MetricState::NotSampled,
             network: MetricState::NotSampled,
@@ -427,4 +438,297 @@ fn cpu_live_smoke_test_after_warmup() {
         }
         other => panic!("expected Measured per_core after warmup, got {other:?}"),
     }
+}
+
+// --- Memory collector deterministic unit tests ---
+
+#[test]
+fn memory_computes_ram_and_swap_utilization_and_distinguishes_available_from_free() {
+    let metrics = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: true,
+        total_bytes: MetricState::Measured(16_000_000_000),
+        used_bytes: MetricState::Measured(4_000_000_000),
+        available_bytes: MetricState::Measured(12_000_000_000),
+        free_bytes: MetricState::Measured(2_000_000_000),
+        swap_total_bytes: MetricState::Measured(4_000_000_000),
+        swap_used_bytes: MetricState::Measured(1_000_000_000),
+        swap_free_bytes: MetricState::Measured(3_000_000_000),
+    });
+
+    assert_eq!(metrics.total_bytes, MetricState::Measured(16_000_000_000));
+    assert_eq!(metrics.used_bytes, MetricState::Measured(4_000_000_000));
+    assert_eq!(
+        metrics.available_bytes,
+        MetricState::Measured(12_000_000_000)
+    );
+    assert_eq!(metrics.free_bytes, MetricState::Measured(2_000_000_000));
+    assert_eq!(metrics.utilization_percent, MetricState::Measured(25.0));
+
+    assert_eq!(
+        metrics.swap.total_bytes,
+        MetricState::Measured(4_000_000_000)
+    );
+    assert_eq!(
+        metrics.swap.used_bytes,
+        MetricState::Measured(1_000_000_000)
+    );
+    assert_eq!(
+        metrics.swap.free_bytes,
+        MetricState::Measured(3_000_000_000)
+    );
+    assert_eq!(
+        metrics.swap.utilization_percent,
+        MetricState::Measured(25.0)
+    );
+}
+
+#[test]
+fn memory_handles_zero_total_and_zero_swap_without_nan_or_div_by_zero() {
+    let metrics = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: true,
+        total_bytes: MetricState::Measured(0),
+        used_bytes: MetricState::Measured(0),
+        available_bytes: MetricState::Measured(0),
+        free_bytes: MetricState::Unsupported,
+        swap_total_bytes: MetricState::Measured(0),
+        swap_used_bytes: MetricState::Measured(0),
+        swap_free_bytes: MetricState::Measured(0),
+    });
+
+    assert!(matches!(
+        metrics.utilization_percent,
+        MetricState::Unavailable { .. }
+    ));
+    assert_eq!(metrics.swap.total_bytes, MetricState::Measured(0));
+    assert_eq!(metrics.swap.used_bytes, MetricState::Measured(0));
+    assert_eq!(metrics.swap.free_bytes, MetricState::Measured(0));
+    assert!(matches!(
+        metrics.swap.utilization_percent,
+        MetricState::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn memory_rejects_out_of_range_utilization_without_invalidating_other_fields() {
+    let metrics = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: true,
+        total_bytes: MetricState::Measured(1_000),
+        used_bytes: MetricState::Measured(1_200),
+        available_bytes: MetricState::Measured(0),
+        free_bytes: MetricState::Unsupported,
+        swap_total_bytes: MetricState::Measured(1_000),
+        swap_used_bytes: MetricState::Measured(0),
+        swap_free_bytes: MetricState::Measured(1_000),
+    });
+
+    assert!(matches!(
+        metrics.utilization_percent,
+        MetricState::Error { .. }
+    ));
+    assert_eq!(metrics.total_bytes, MetricState::Measured(1_000));
+    assert_eq!(metrics.swap.utilization_percent, MetricState::Measured(0.0));
+}
+
+#[test]
+fn memory_swap_error_does_not_invalidate_ram_metrics() {
+    let err = MetricState::Error {
+        message: "failed to enumerate Windows pagefiles".to_string(),
+    };
+    let metrics = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: true,
+        total_bytes: MetricState::Measured(10_000),
+        used_bytes: MetricState::Measured(2_500),
+        available_bytes: MetricState::Measured(7_500),
+        free_bytes: MetricState::Unsupported,
+        swap_total_bytes: err.clone(),
+        swap_used_bytes: err.clone(),
+        swap_free_bytes: err,
+    });
+
+    assert_eq!(metrics.utilization_percent, MetricState::Measured(25.0));
+    assert_eq!(metrics.total_bytes, MetricState::Measured(10_000));
+    assert!(matches!(
+        metrics.swap.total_bytes,
+        MetricState::Error { .. }
+    ));
+    assert!(matches!(
+        metrics.swap.utilization_percent,
+        MetricState::Error { .. }
+    ));
+}
+
+#[test]
+fn memory_disabled_and_not_sampled_states_apply_to_ram_and_swap() {
+    let disabled = build_memory_metrics(RawMemorySample {
+        enabled: false,
+        sampled: false,
+        total_bytes: MetricState::Measured(1),
+        used_bytes: MetricState::Measured(1),
+        available_bytes: MetricState::Measured(0),
+        free_bytes: MetricState::Measured(0),
+        swap_total_bytes: MetricState::Measured(1),
+        swap_used_bytes: MetricState::Measured(0),
+        swap_free_bytes: MetricState::Measured(1),
+    });
+
+    assert_eq!(disabled.total_bytes, MetricState::Disabled);
+    assert_eq!(disabled.utilization_percent, MetricState::Disabled);
+    assert_eq!(disabled.swap.total_bytes, MetricState::Disabled);
+    assert_eq!(disabled.swap.utilization_percent, MetricState::Disabled);
+
+    let not_sampled = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: false,
+        total_bytes: MetricState::NotSampled,
+        used_bytes: MetricState::NotSampled,
+        available_bytes: MetricState::NotSampled,
+        free_bytes: MetricState::NotSampled,
+        swap_total_bytes: MetricState::NotSampled,
+        swap_used_bytes: MetricState::NotSampled,
+        swap_free_bytes: MetricState::NotSampled,
+    });
+
+    assert_eq!(not_sampled.total_bytes, MetricState::NotSampled);
+    assert_eq!(not_sampled.utilization_percent, MetricState::NotSampled);
+    assert_eq!(not_sampled.swap.total_bytes, MetricState::NotSampled);
+    assert_eq!(
+        not_sampled.swap.utilization_percent,
+        MetricState::NotSampled
+    );
+}
+
+#[test]
+fn memory_metrics_roundtrip_in_telemetry_envelope_json() {
+    let temp = TempDir::new().expect("tempdir");
+    let agent_id = resolve_or_create_agent_id(temp.path()).expect("agent_id");
+    let sys_snapshot = collect_system();
+    let memory = build_memory_metrics(RawMemorySample {
+        enabled: true,
+        sampled: true,
+        total_bytes: MetricState::Measured(32_000_000_000),
+        used_bytes: MetricState::Measured(8_000_000_000),
+        available_bytes: MetricState::Measured(24_000_000_000),
+        free_bytes: MetricState::Unsupported,
+        swap_total_bytes: MetricState::Measured(0),
+        swap_used_bytes: MetricState::Measured(0),
+        swap_free_bytes: MetricState::Measured(0),
+    });
+
+    let envelope = TelemetryEnvelope::new(
+        agent_id,
+        "node-mem-json",
+        sys_snapshot.metrics.hostname.clone(),
+        sys_snapshot.platform,
+        IntervalSummary {
+            cpu_seconds: 15,
+            memory_seconds: 60,
+            network_seconds: 15,
+            disk_seconds: 60,
+            system_seconds: 300,
+        },
+        TelemetryMetrics {
+            system: sys_snapshot.metrics,
+            cpu: CpuMetrics {
+                utilization_percent: MetricState::NotSampled,
+                per_core: MetricState::NotSampled,
+                logical_cpu_count: MetricState::NotSampled,
+                load_average: MetricState::NotSampled,
+            },
+            memory,
+            disks: MetricState::NotSampled,
+            network: MetricState::NotSampled,
+        },
+    );
+
+    let json = serde_json::to_string(&envelope).expect("serialize");
+    let decoded: TelemetryEnvelope = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.metrics.memory, envelope.metrics.memory);
+}
+
+// --- Memory collector live system smoke test ---
+
+#[test]
+fn memory_live_smoke_test() {
+    let mut collector = MemoryCollector::new();
+    let metrics = collector.sample(true);
+
+    let total = match metrics.total_bytes {
+        MetricState::Measured(v) => {
+            assert!(v > 0, "total_bytes must be > 0 on live host");
+            v
+        }
+        other => panic!("expected Measured total_bytes, got {other:?}"),
+    };
+
+    let used = match metrics.used_bytes {
+        MetricState::Measured(v) => {
+            assert!(
+                v <= total,
+                "used_bytes ({v}) must not exceed total_bytes ({total})"
+            );
+            v
+        }
+        other => panic!("expected Measured used_bytes, got {other:?}"),
+    };
+
+    match metrics.available_bytes {
+        MetricState::Measured(v) => {
+            assert!(
+                v <= total,
+                "available_bytes ({v}) must not exceed total_bytes ({total})"
+            );
+        }
+        other => panic!("expected Measured available_bytes, got {other:?}"),
+    }
+
+    match metrics.utilization_percent {
+        MetricState::Measured(pct) => {
+            assert!(pct.is_finite());
+            assert!((0.0..=100.0).contains(&pct));
+        }
+        other => panic!("expected Measured utilization_percent, got {other:?}"),
+    }
+
+    #[cfg(target_os = "windows")]
+    assert_eq!(metrics.free_bytes, MetricState::Unsupported);
+    #[cfg(target_os = "linux")]
+    match metrics.free_bytes {
+        MetricState::Measured(v) => assert!(v <= total),
+        other => panic!("expected Measured free_bytes on Linux, got {other:?}"),
+    }
+
+    let swap_total = match metrics.swap.total_bytes {
+        MetricState::Measured(v) => v,
+        other => panic!("expected Measured swap.total_bytes, got {other:?}"),
+    };
+    let swap_used = match metrics.swap.used_bytes {
+        MetricState::Measured(v) => v,
+        other => panic!("expected Measured swap.used_bytes, got {other:?}"),
+    };
+    let swap_free = match metrics.swap.free_bytes {
+        MetricState::Measured(v) => v,
+        other => panic!("expected Measured swap.free_bytes, got {other:?}"),
+    };
+    assert!(swap_used <= swap_total);
+    assert_eq!(swap_free, swap_total.saturating_sub(swap_used));
+    if swap_total > 0 {
+        match metrics.swap.utilization_percent {
+            MetricState::Measured(pct) => {
+                assert!(pct.is_finite());
+                assert!((0.0..=100.0).contains(&pct));
+            }
+            other => panic!("expected Measured swap.utilization_percent, got {other:?}"),
+        }
+    } else {
+        assert!(matches!(
+            metrics.swap.utilization_percent,
+            MetricState::Unavailable { .. }
+        ));
+    }
+
+    let _ = used;
 }

@@ -166,8 +166,9 @@ pub struct LoadAverage {
 ///
 /// Platform semantics:
 /// - Linux: `available_bytes` maps to `MemAvailable`, `free_bytes` maps to `MemFree`.
-/// - Windows: `available_bytes` maps to available physical memory; `free_bytes` is `Unsupported`
-///   where the OS does not expose a distinct `MemFree` separate from `Available`.
+/// - Windows: `available_bytes` maps to available physical memory (`ullAvailPhys`);
+///   `free_bytes` is `Unsupported` because Windows does not expose a distinct `MemFree`
+///   separate from `Available`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryMetrics {
     pub total_bytes: MetricState<u64>,
@@ -175,8 +176,20 @@ pub struct MemoryMetrics {
     pub available_bytes: MetricState<u64>,
     pub free_bytes: MetricState<u64>,
     pub utilization_percent: MetricState<f64>,
-    pub swap_total_bytes: MetricState<u64>,
-    pub swap_used_bytes: MetricState<u64>,
+    pub swap: SwapMetrics,
+}
+
+/// Swap / pagefile memory metrics.
+///
+/// Platform semantics:
+/// - Linux: `total_bytes`, `used_bytes`, and `free_bytes` map to kernel swap space.
+/// - Windows: derived from Windows pagefile/commit limits (`CommitLimit - PhysicalTotal`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwapMetrics {
+    pub total_bytes: MetricState<u64>,
+    pub used_bytes: MetricState<u64>,
+    pub free_bytes: MetricState<u64>,
+    pub utilization_percent: MetricState<f64>,
 }
 
 /// Capacity and usage metrics for a single mounted filesystem.
