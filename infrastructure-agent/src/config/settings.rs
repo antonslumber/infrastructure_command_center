@@ -9,6 +9,7 @@ pub struct AgentConfig {
     pub intervals: IntervalConfig,
     pub collectors: CollectorToggleConfig,
     pub disk: DiskFilterConfig,
+    pub network: NetworkFilterConfig,
     pub output: OutputConfig,
     pub logging: LoggingConfig,
 }
@@ -102,6 +103,15 @@ impl Default for DiskFilterConfig {
             exclude_removable: false,
         }
     }
+}
+
+/// Network interface filtering options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NetworkFilterConfig {
+    /// Interface names to exclude (empty by default; virtual/VPN/loopback interfaces
+    /// are discovered unless explicitly excluded here).
+    pub exclude_interfaces: Vec<String>,
 }
 
 /// Local JSON output formatting options.

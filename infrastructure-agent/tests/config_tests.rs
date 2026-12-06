@@ -23,6 +23,8 @@ fn parses_example_config_file() {
     assert_eq!(config.intervals.system_seconds, 300);
     assert!(config.collectors.cpu);
     assert!(config.collectors.disk_io);
+    assert!(config.collectors.network);
+    assert!(config.network.exclude_interfaces.is_empty());
     assert!(!config.output.pretty);
     assert_eq!(config.logging.level, "info");
 }

@@ -7,15 +7,21 @@ use infrastructure_agent::collectors::disk::{
 use infrastructure_agent::collectors::memory::{
     build_memory_metrics, MemoryCollector, RawMemorySample,
 };
+use infrastructure_agent::collectors::network::{
+    classify_linux_interface, classify_windows_interface, combine_packet_counters,
+    compute_network_deltas, enumerate_linux_interfaces_in, map_windows_oper_status,
+    parse_linux_operstate, parse_u64_counter, read_linux_interface_from_dir,
+    should_include_interface, NetworkBaseline, NetworkCollector, RawNetworkInterfaceSample,
+};
 use infrastructure_agent::collectors::system::{
     build_system_snapshot, collect_system, parse_proc_uptime, read_proc_uptime_from, RawSystemInfo,
 };
 use infrastructure_agent::collectors::{sanitize_error_message, MAX_ERROR_MESSAGE_LEN};
 use infrastructure_agent::config::resolve_or_create_agent_id;
-use infrastructure_agent::config::settings::DiskFilterConfig;
+use infrastructure_agent::config::settings::{DiskFilterConfig, NetworkFilterConfig};
 use infrastructure_agent::telemetry::{
-    CpuMetrics, DiskTelemetry, FilesystemKind, IntervalSummary, LoadAverage, MemoryMetrics,
-    MetricState, SwapMetrics, TelemetryEnvelope, TelemetryMetrics,
+    CpuMetrics, DiskTelemetry, FilesystemKind, InterfaceKind, InterfaceState, IntervalSummary,
+    LoadAverage, MemoryMetrics, MetricState, SwapMetrics, TelemetryEnvelope, TelemetryMetrics,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -1254,5 +1260,397 @@ fn disk_live_smoke_test() {
             eprintln!("disk_live_smoke_test: physical devices state = {other:?}");
         }
         other => panic!("unexpected devices state on live host: {other:?}"),
+    }
+}
+
+// --- Network collector deterministic unit tests ---
+
+#[test]
+fn network_counter_parsing_handles_zero_max_u64_and_invalid_inputs() {
+    assert_eq!(parse_u64_counter("0\n"), Ok(0));
+    assert_eq!(parse_u64_counter("18446744073709551615\n"), Ok(u64::MAX));
+    assert_eq!(parse_u64_counter("  123456789 "), Ok(123_456_789));
+
+    for bad in ["", "   \n", "-1", "abc", "18446744073709551616", "12.34"] {
+        assert!(
+            parse_u64_counter(bad).is_err(),
+            "expected parse_u64_counter({bad:?}) to fail"
+        );
+    }
+}
+
+#[test]
+fn network_classification_and_operstate_are_conservative() {
+    assert_eq!(classify_linux_interface(772, None), InterfaceKind::Loopback);
+    assert_eq!(classify_linux_interface(65534, None), InterfaceKind::Tunnel);
+    assert_eq!(classify_linux_interface(768, None), InterfaceKind::Tunnel);
+    assert_eq!(
+        classify_linux_interface(
+            1,
+            Some("/sys/devices/pci0000:00/0000:00:1c.0/0000:02:00.0/net/enp2s0")
+        ),
+        InterfaceKind::Physical
+    );
+    assert_eq!(
+        classify_linux_interface(1, Some("/sys/devices/virtual/net/docker0")),
+        InterfaceKind::Virtual
+    );
+    assert_eq!(
+        classify_linux_interface(1, Some("/sys/devices/LNXSYSTM:00/VMBUS:00/net/eth0")),
+        InterfaceKind::Unknown
+    );
+    assert_eq!(classify_linux_interface(1, None), InterfaceKind::Unknown);
+    assert_eq!(classify_linux_interface(9999, None), InterfaceKind::Unknown);
+
+    assert_eq!(
+        classify_windows_interface(24, 0, false),
+        InterfaceKind::Loopback
+    );
+    assert_eq!(
+        classify_windows_interface(131, 0, false),
+        InterfaceKind::Tunnel
+    );
+    assert_eq!(
+        classify_windows_interface(6, 2, false),
+        InterfaceKind::Tunnel
+    );
+    assert_eq!(
+        classify_windows_interface(6, 0, true),
+        InterfaceKind::Physical
+    );
+    assert_eq!(
+        classify_windows_interface(6, 0, false),
+        InterfaceKind::Unknown
+    );
+
+    assert_eq!(parse_linux_operstate("up\n"), InterfaceState::Up);
+    assert_eq!(parse_linux_operstate("down\n"), InterfaceState::Down);
+    assert_eq!(
+        parse_linux_operstate("lowerlayerdown"),
+        InterfaceState::Down
+    );
+    assert_eq!(parse_linux_operstate("notpresent"), InterfaceState::Down);
+    assert_eq!(parse_linux_operstate("dormant"), InterfaceState::Unknown);
+    assert_eq!(parse_linux_operstate("testing"), InterfaceState::Unknown);
+    assert_eq!(parse_linux_operstate("unknown"), InterfaceState::Unknown);
+    assert_eq!(parse_linux_operstate("bogus"), InterfaceState::Unknown);
+
+    assert_eq!(map_windows_oper_status(1), InterfaceState::Up);
+    assert_eq!(map_windows_oper_status(2), InterfaceState::Down);
+    assert_eq!(map_windows_oper_status(3), InterfaceState::Unknown);
+    assert_eq!(map_windows_oper_status(4), InterfaceState::Unknown);
+    assert_eq!(map_windows_oper_status(5), InterfaceState::Unknown);
+    assert_eq!(map_windows_oper_status(6), InterfaceState::Down);
+    assert_eq!(map_windows_oper_status(7), InterfaceState::Down);
+    assert_eq!(map_windows_oper_status(99), InterfaceState::Unknown);
+}
+
+#[test]
+fn network_windows_packet_combine_checks_overflow_independently() {
+    assert_eq!(combine_packet_counters(0, 0), MetricState::Measured(0));
+    assert_eq!(combine_packet_counters(100, 25), MetricState::Measured(125));
+    assert!(matches!(
+        combine_packet_counters(u64::MAX, 1),
+        MetricState::Error { .. }
+    ));
+}
+
+#[test]
+fn network_deltas_compute_actual_elapsed_rates_and_handle_resets_and_disappearance() {
+    let mut baselines: HashMap<String, NetworkBaseline> = HashMap::new();
+    let t0 = Instant::now();
+
+    let first = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "ifindex:2:eth0".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "ifindex:2:eth0".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(1_000),
+            transmitted_bytes: MetricState::Measured(500),
+            received_packets: MetricState::Measured(10),
+            transmitted_packets: MetricState::Measured(5),
+        }],
+        t0,
+    );
+    assert_eq!(first[0].rx_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(first[0].tx_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(first[0].rx_packets_per_sec, MetricState::NotSampled);
+    assert_eq!(first[0].tx_packets_per_sec, MetricState::NotSampled);
+
+    // 2.5 seconds elapsed -> actual elapsed time division, including 0 delta.
+    let t1 = t0 + Duration::from_millis(2500);
+    let second = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "ifindex:2:eth0".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "ifindex:2:eth0".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(3_500),
+            transmitted_bytes: MetricState::Measured(500),
+            received_packets: MetricState::Measured(35),
+            transmitted_packets: MetricState::Measured(5),
+        }],
+        t1,
+    );
+    assert_eq!(second[0].rx_bytes_per_sec, MetricState::Measured(1_000.0));
+    assert_eq!(second[0].tx_bytes_per_sec, MetricState::Measured(0.0));
+    assert_eq!(second[0].rx_packets_per_sec, MetricState::Measured(10.0));
+    assert_eq!(second[0].tx_packets_per_sec, MetricState::Measured(0.0));
+
+    // Counter reset on rx_bytes -> Unavailable; tx_bytes continues normally; baseline updates.
+    let t2 = t1 + Duration::from_secs(2);
+    let reset = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "ifindex:2:eth0".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "ifindex:2:eth0".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(200),
+            transmitted_bytes: MetricState::Measured(1_500),
+            received_packets: MetricState::Measured(2),
+            transmitted_packets: MetricState::Measured(15),
+        }],
+        t2,
+    );
+    assert!(matches!(
+        reset[0].rx_bytes_per_sec,
+        MetricState::Unavailable { .. }
+    ));
+    assert!(matches!(
+        reset[0].rx_packets_per_sec,
+        MetricState::Unavailable { .. }
+    ));
+    assert_eq!(reset[0].tx_bytes_per_sec, MetricState::Measured(500.0));
+    assert_eq!(reset[0].tx_packets_per_sec, MetricState::Measured(5.0));
+
+    // Identity change for same id -> resets throughput to NotSampled.
+    let t3 = t2 + Duration::from_secs(2);
+    let replaced = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "ifindex:2:eth0".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "ifindex:9:eth0".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(9_000),
+            transmitted_bytes: MetricState::Measured(9_000),
+            received_packets: MetricState::Measured(90),
+            transmitted_packets: MetricState::Measured(90),
+        }],
+        t3,
+    );
+    assert_eq!(replaced[0].rx_bytes_per_sec, MetricState::NotSampled);
+    assert_eq!(replaced[0].tx_bytes_per_sec, MetricState::NotSampled);
+
+    // Interface disappears -> baseline removed; reappears -> NotSampled.
+    let t4 = t3 + Duration::from_secs(1);
+    let empty = compute_network_deltas(&mut baselines, vec![], t4);
+    assert!(empty.is_empty());
+    assert!(baselines.is_empty());
+
+    let t5 = t4 + Duration::from_secs(1);
+    let reappeared = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "ifindex:2:eth0".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "ifindex:9:eth0".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(10_000),
+            transmitted_bytes: MetricState::Measured(10_000),
+            received_packets: MetricState::Measured(100),
+            transmitted_packets: MetricState::Measured(100),
+        }],
+        t5,
+    );
+    assert_eq!(reappeared[0].rx_bytes_per_sec, MetricState::NotSampled);
+}
+
+#[test]
+fn network_independent_failures_and_zero_elapsed_do_not_corrupt_other_metrics() {
+    let mut baselines: HashMap<String, NetworkBaseline> = HashMap::new();
+    let t0 = Instant::now();
+
+    let s1 = vec![
+        RawNetworkInterfaceSample {
+            id: "if1".to_string(),
+            name: "eth0".to_string(),
+            instance_key: "if1".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Error {
+                message: "read error".to_string(),
+            },
+            transmitted_bytes: MetricState::Measured(100),
+            received_packets: MetricState::Unsupported,
+            transmitted_packets: MetricState::Measured(1),
+        },
+        RawNetworkInterfaceSample {
+            id: "if2".to_string(),
+            name: "tailscale0".to_string(),
+            instance_key: "if2".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Tunnel),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(500),
+            transmitted_bytes: MetricState::Measured(500),
+            received_packets: MetricState::Measured(5),
+            transmitted_packets: MetricState::Measured(5),
+        },
+    ];
+    let _ = compute_network_deltas(&mut baselines, s1, t0);
+
+    // Same timestamp (elapsed == 0) -> NotSampled instead of div-by-zero.
+    let zero_elapsed = compute_network_deltas(
+        &mut baselines,
+        vec![RawNetworkInterfaceSample {
+            id: "if2".to_string(),
+            name: "tailscale0".to_string(),
+            instance_key: "if2".to_string(),
+            identity_stable: true,
+            classification: MetricState::Measured(InterfaceKind::Tunnel),
+            operational_state: MetricState::Measured(InterfaceState::Up),
+            received_bytes: MetricState::Measured(600),
+            transmitted_bytes: MetricState::Measured(600),
+            received_packets: MetricState::Measured(6),
+            transmitted_packets: MetricState::Measured(6),
+        }],
+        t0,
+    );
+    assert_eq!(zero_elapsed[0].rx_bytes_per_sec, MetricState::NotSampled);
+}
+
+#[test]
+fn network_linux_sysfs_fixture_and_filtering_and_disabled_roundtrip() {
+    let temp = TempDir::new().expect("tempdir");
+    let iface_dir = temp.path().join("eth0");
+    let stats_dir = iface_dir.join("statistics");
+    fs::create_dir_all(&stats_dir).expect("create stats");
+    fs::create_dir_all(iface_dir.join("device")).expect("create device");
+    fs::write(iface_dir.join("ifindex"), "2\n").expect("ifindex");
+    fs::write(iface_dir.join("operstate"), "up\n").expect("operstate");
+    fs::write(iface_dir.join("type"), "1\n").expect("type");
+    fs::write(stats_dir.join("rx_bytes"), "4096\n").expect("rx_bytes");
+    fs::write(stats_dir.join("tx_bytes"), "2048\n").expect("tx_bytes");
+    fs::write(stats_dir.join("rx_packets"), "bad\n").expect("rx_packets");
+    // tx_packets intentionally omitted to verify missing file -> Unavailable.
+
+    let parsed = read_linux_interface_from_dir(&iface_dir, "eth0");
+    assert_eq!(parsed.id, "ifindex:2:eth0");
+    assert!(parsed.identity_stable);
+    assert_eq!(
+        parsed.operational_state,
+        MetricState::Measured(InterfaceState::Up)
+    );
+    assert_eq!(parsed.received_bytes, MetricState::Measured(4096));
+    assert_eq!(parsed.transmitted_bytes, MetricState::Measured(2048));
+    assert!(matches!(parsed.received_packets, MetricState::Error { .. }));
+    assert!(matches!(
+        parsed.transmitted_packets,
+        MetricState::Unavailable { .. }
+    ));
+
+    // Missing/malformed ifindex -> identity_stable = false -> rates remain NotSampled across ticks.
+    fs::write(iface_dir.join("ifindex"), "not-an-int\n").expect("corrupt ifindex");
+    let unstable = read_linux_interface_from_dir(&iface_dir, "eth0");
+    assert!(!unstable.identity_stable);
+    let mut baselines: HashMap<String, NetworkBaseline> = HashMap::new();
+    let t0 = Instant::now();
+    let _ = compute_network_deltas(&mut baselines, vec![unstable.clone()], t0);
+    assert!(baselines.is_empty());
+    let second =
+        compute_network_deltas(&mut baselines, vec![unstable], t0 + Duration::from_secs(2));
+    assert_eq!(second[0].rx_bytes_per_sec, MetricState::NotSampled);
+
+    // Missing net root directory must fail explicitly rather than returning empty list.
+    let missing_root = temp.path().join("nonexistent_net");
+    assert!(enumerate_linux_interfaces_in(&missing_root, &NetworkFilterConfig::default()).is_err());
+
+    let mut filter = NetworkFilterConfig::default();
+    assert!(should_include_interface("docker0", &filter));
+    assert!(should_include_interface("tailscale0", &filter));
+    assert!(should_include_interface("lo", &filter));
+    filter.exclude_interfaces.push("lo".to_string());
+    assert!(!should_include_interface("LO", &filter));
+    assert!(should_include_interface("eth0", &filter));
+
+    let mut collector = NetworkCollector::new();
+    assert_eq!(collector.sample(false, &filter), MetricState::Disabled);
+}
+
+// --- Network collector live system smoke test ---
+
+#[test]
+fn network_live_smoke_test() {
+    let mut collector = NetworkCollector::new();
+    let filter = NetworkFilterConfig::default();
+
+    let first = collector.sample(true, &filter);
+    let ifaces = match first {
+        MetricState::Measured(list) => {
+            eprintln!(
+                "network_live_smoke_test: discovered interfaces = {}",
+                list.len()
+            );
+            assert!(
+                !list.is_empty(),
+                "expected at least one network interface on live host"
+            );
+            for iface in &list {
+                eprintln!(
+                    "  iface={} id={} class={:?} state={:?} rx={:?} tx={:?}",
+                    iface.name,
+                    iface.id,
+                    iface.classification,
+                    iface.operational_state,
+                    iface.received_bytes,
+                    iface.transmitted_bytes
+                );
+                assert!(!iface.id.is_empty());
+                assert!(!iface.name.is_empty());
+                assert_eq!(iface.rx_bytes_per_sec, MetricState::NotSampled);
+                assert_eq!(iface.tx_bytes_per_sec, MetricState::NotSampled);
+                assert_eq!(iface.rx_packets_per_sec, MetricState::NotSampled);
+                assert_eq!(iface.tx_packets_per_sec, MetricState::NotSampled);
+            }
+            list
+        }
+        other => panic!("expected Measured network interfaces on live host, got {other:?}"),
+    };
+
+    std::thread::sleep(Duration::from_millis(50));
+    let second = collector.sample(true, &filter);
+    match second {
+        MetricState::Measured(list2) => {
+            assert!(!list2.is_empty());
+            for iface in &list2 {
+                if ifaces.iter().any(|prev| prev.id == iface.id) {
+                    assert!(
+                        matches!(
+                            iface.rx_bytes_per_sec,
+                            MetricState::Measured(_) | MetricState::Unavailable { .. }
+                        ),
+                        "unexpected rx_bytes_per_sec: {:?}",
+                        iface.rx_bytes_per_sec
+                    );
+                }
+            }
+        }
+        other => panic!("expected Measured network interfaces on second sample, got {other:?}"),
     }
 }

@@ -1,9 +1,9 @@
 use chrono::{DateTime, Utc};
 use infrastructure_agent::config::{load_config_from_str, resolve_or_create_agent_id};
 use infrastructure_agent::telemetry::{
-    CpuMetrics, DiskIoMetrics, DiskTelemetry, FilesystemKind, FilesystemMetrics, InterfaceState,
-    IntervalSummary, LogicalCpuMetrics, MemoryMetrics, MetricState, NetworkMetrics, PlatformInfo,
-    SwapMetrics, SystemMetrics, TelemetryEnvelope, TelemetryMetrics, SCHEMA_VERSION,
+    CpuMetrics, DiskIoMetrics, DiskTelemetry, FilesystemKind, FilesystemMetrics, InterfaceKind,
+    InterfaceState, IntervalSummary, LogicalCpuMetrics, MemoryMetrics, MetricState, NetworkMetrics,
+    PlatformInfo, SwapMetrics, SystemMetrics, TelemetryEnvelope, TelemetryMetrics, SCHEMA_VERSION,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -241,14 +241,18 @@ fn sample_envelope(
             }]),
         },
         network: MetricState::Measured(vec![NetworkMetrics {
-            interface: "Ethernet".to_string(),
+            id: "guid:00000000-0000-0000-0000-000000000001".to_string(),
+            name: "Ethernet".to_string(),
+            classification: MetricState::Measured(InterfaceKind::Physical),
+            operational_state: MetricState::Measured(InterfaceState::Up),
             received_bytes: MetricState::Measured(1024),
             transmitted_bytes: MetricState::Measured(0),
             received_packets: MetricState::Measured(10),
             transmitted_packets: MetricState::Measured(0),
             rx_bytes_per_sec: MetricState::NotSampled,
             tx_bytes_per_sec: MetricState::NotSampled,
-            operational_state: MetricState::Measured(InterfaceState::Up),
+            rx_packets_per_sec: MetricState::NotSampled,
+            tx_packets_per_sec: MetricState::NotSampled,
         }]),
     };
 

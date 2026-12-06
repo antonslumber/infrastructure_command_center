@@ -238,16 +238,34 @@ pub struct DiskIoMetrics {
 }
 
 /// Cumulative counters and derived throughput for a single network interface.
+///
+/// Note: Interfaces may represent overlapping traffic (e.g., physical NIC + bridge + VPN tunnel);
+/// consumers must not sum interface counters as a global unique traffic total.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkMetrics {
-    pub interface: String,
+    pub id: String,
+    pub name: String,
+    pub classification: MetricState<InterfaceKind>,
+    pub operational_state: MetricState<InterfaceState>,
     pub received_bytes: MetricState<u64>,
     pub transmitted_bytes: MetricState<u64>,
     pub received_packets: MetricState<u64>,
     pub transmitted_packets: MetricState<u64>,
     pub rx_bytes_per_sec: MetricState<f64>,
     pub tx_bytes_per_sec: MetricState<f64>,
-    pub operational_state: MetricState<InterfaceState>,
+    pub rx_packets_per_sec: MetricState<f64>,
+    pub tx_packets_per_sec: MetricState<f64>,
+}
+
+/// Conservative OS-evidenced classification of a network interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceKind {
+    Physical,
+    Loopback,
+    Tunnel,
+    Virtual,
+    Unknown,
 }
 
 /// Operational link state of a network interface.

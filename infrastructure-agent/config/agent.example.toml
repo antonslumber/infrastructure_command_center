@@ -56,6 +56,10 @@ exclude_filesystems = [
 exclude_mount_prefixes = ["/proc", "/sys", "/dev", "/run", "/snap"]
 exclude_removable = false
 
+[network]
+# Interface names to exclude (empty by default).
+exclude_interfaces = []
+
 [output]
 # Compact NDJSON by default; set to true for human-readable local output.
 pretty = false
