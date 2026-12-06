@@ -1,0 +1,52 @@
+# Infrastructure Command Center (ICC) — Agent Configuration Example
+
+[agent]
+# Stable, unique machine identifier. Must be configured per host (or via ICC_NODE_ID).
+node_id = "node_001"
+# Directory where persistent agent state (such as agent_id) is stored.
+state_dir = "./data"
+
+[intervals]
+cpu_seconds = 15
+memory_seconds = 15
+network_seconds = 15
+disk_seconds = 60
+system_seconds = 300
+
+[collectors]
+system = true
+cpu = true
+memory = true
+disk = true
+network = true
+
+[disk]
+# Virtual/pseudo filesystems excluded by default.
+exclude_filesystems = [
+  "tmpfs",
+  "devtmpfs",
+  "proc",
+  "sysfs",
+  "cgroup",
+  "cgroup2",
+  "overlay",
+  "squashfs",
+  "debugfs",
+  "tracefs",
+  "securityfs",
+  "pstore",
+  "fusectl",
+  "configfs",
+  "ramfs",
+  "hugetlbfs",
+  "mqueue",
+]
+exclude_mount_prefixes = []
+
+[output]
+# Compact NDJSON by default; set to true for human-readable local output.
+pretty = false
+
+[logging]
+level = "info"
+json = false

@@ -1,0 +1,23 @@
+[package]
+name = "infrastructure-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Cross-platform lightweight infrastructure monitoring agent for Infrastructure Command Center (ICC)"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.33"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"

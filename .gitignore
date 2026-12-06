@@ -1,0 +1,18 @@
+# Rust / Cargo build outputs
+**/target/
+**/*.rs.bk
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Personal/local agent configuration & persistent state
+**/config/agent.toml
+**/data/
+
+# Editor swap files
+*.swp
+*.swo
